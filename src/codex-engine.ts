@@ -49,6 +49,49 @@ function searchPath(): string {
   ].join(':');
 }
 
+/**
+ * Where the agent installs Codex when the computer has none: a folder it owns,
+ * so the install needs no sudo. `npm install -g` writes to the global prefix,
+ * which on many Macs is root-owned and fails with EACCES (VIBE-569).
+ */
+export function ownCodexPrefix(): string {
+  return path.join(os.homedir(), '.vibekit', 'codex');
+}
+
+/** The Codex binary the agent's own install puts there. Windows keeps npm's global install. */
+export function ownCodexBinary(): string | null {
+  return process.platform === 'win32' ? null : path.join(ownCodexPrefix(), 'bin', 'codex');
+}
+
+/** The npm arguments that install Codex where findCodexBinary looks for it. */
+export function codexInstallArgs(): string[] {
+  return process.platform === 'win32'
+    ? ['install', '-g', '@openai/codex']
+    : ['install', '-g', '--prefix', ownCodexPrefix(), '@openai/codex'];
+}
+
+/** The agent's own Codex as a person types it at a terminal (the shell expands `~`). */
+const OWN_CODEX_TYPED = '~/.vibekit/codex/bin/codex';
+
+/**
+ * The commands a reply or log line names for this Codex. The agent's own
+ * install is not on PATH, so a bare `codex login` would say "command not
+ * found" there; it gets its full path, and updates go to the same folder.
+ */
+export function codexCommands(binary: string | null | undefined): { codex: string; install: string } {
+  const own = ownCodexBinary();
+  if (!own) return { codex: 'codex', install: 'npm install -g @openai/codex' };
+  return binary && !samePath(binary, own)
+    ? { codex: 'codex', install: 'npm install -g @openai/codex' }
+    : { codex: OWN_CODEX_TYPED, install: 'npm install -g --prefix ~/.vibekit/codex @openai/codex' };
+}
+
+/** Two spellings of one file, such as the same Codex through a symlinked home. */
+function samePath(a: string, b: string): boolean {
+  if (a === b) return true;
+  try { return fs.realpathSync(a) === fs.realpathSync(b); } catch { return false; }
+}
+
 /** `codex --version` for one candidate, or null when it does not run (a broken install counts as absent). */
 function codexVersion(binary: string): string | null {
   try {
@@ -87,6 +130,8 @@ export function findCodexBinary(log: (line: string) => void = console.log): { pa
     if (prefix) candidates.push(path.join(prefix, 'bin', 'codex'));
   } catch { /* no npm */ }
   candidates.push('/opt/homebrew/bin/codex', '/usr/local/bin/codex', path.join(home, '.npm-global', 'bin', 'codex'));
+  const own = ownCodexBinary();
+  if (own) candidates.push(own);
 
   const seen = new Set<string>();
   for (const candidate of candidates) {

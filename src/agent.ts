@@ -11,10 +11,22 @@ import {
   Config, ConfigChange, describeLoosenings, isValidModel, CONFIG_CHANGE_KEYS,
   Engine, CodexAccess, codexAccessFor, codexToolListProblem, codexReportedTools,
 } from './config';
-import { CodexEngine, CODEX_TESTED_VERSION, McpServerSpec, VKCONFIG_SERVER, codexLoggedIn, findCodexBinary, isOlderVersion } from './codex-engine';
+import { CodexEngine, CODEX_TESTED_VERSION, McpServerSpec, VKCONFIG_SERVER, codexCommands, codexInstallArgs, codexLoggedIn, ownCodexBinary, findCodexBinary, isOlderVersion } from './codex-engine';
 import { CODEX_NOT_INSTALLED, CodexTurnEnd, codexErrorReply } from './codex-translate';
 import { localImageRefs, readImageForPhone } from './local-images';
 import { listClaudeSessions, claudeSessionFile, recentClaudeTurns } from './claude-sessions';
+
+/**
+ * The command line a self-update relaunches with. A `link` that went on to
+ * start the agent must come back as `start` in the same folder: relaunched as
+ * `link`, the detached copy (no terminal) would pair again instead of serving
+ * (VIBE-569). The engine `link` chose is already saved, so `start` reads it.
+ */
+export function relaunchArgs(args: string[], workingDirectory: string): string[] {
+  // args[0] is the script, args[1] the command word.
+  if (args[1] !== 'link') return args;
+  return [args[0], 'start', '-d', workingDirectory];
+}
 
 /** The phone's answer to anything we blocked on: a tool permission prompt, or
  *  a config change that would reduce safety. */
@@ -277,7 +289,7 @@ export class AgentClient {
   // mcp-config written next to the OS tmpdir once per process.
   private mcpConfigPath: string | null = null;
   /** How long the phone gets before the agent denies locally. Well inside
-   *  the server's 5-minute per-run SSE ceiling, so a silent phone degrades
+   *  the server's 14-minute run ceiling (REMOTE_RUN_CEILING_MS), so a silent phone degrades
    *  into a readable deny instead of a dead turn. */
   private static readonly APPROVAL_TIMEOUT_MS = 180_000;
   // Set once we've kicked off an auto-update this process, so a flurry of
@@ -375,13 +387,15 @@ export class AgentClient {
   // resume failed, instead of looping forever on the same dead id.
   private resumedSessionThisRun = false;
 
-  // Hard kill timer for a wedged run. Mirrors the server's 5-min SSE
-  // ceiling at src/routes/remote-app.ts so client + server agree on "this
-  // run is dead". Without this the active run can sit forever on
+  // Hard kill timer for a wedged run. One minute under the server's 14-min
+  // run ceiling (REMOTE_RUN_CEILING_MS in src/services/remote-agent.ts), so
+  // this agent's own "stopped" reply lands before the server gives up on the
+  // run, and a long build is not cut at 5 minutes while the phone still waits
+  // (VIBE-649). Without this the active run can sit forever on
   // an infinite bash loop / stuck API call, blocking every subsequent
   // message and leaving the user staring at a spinner.
   private runTimeout: NodeJS.Timeout | null = null;
-  private static readonly RUN_TIMEOUT_MS = 5 * 60_000;
+  private static readonly RUN_TIMEOUT_MS = 13 * 60_000;
 
   // Set when handleUserMessage acknowledged the cancellation of a previous
   // in-flight run before overwriting currentChatId. Stops the killed run's
@@ -446,10 +460,14 @@ export class AgentClient {
 
       // One command instead of two. Pairing and then separately starting is
       // where most people who generated a code never connected a computer
-      // (51 codes, 4 linked, 2026-08-01). Asked only at a terminal; Enter
-      // alone means yes, and "n" leaves the old two-step path intact.
-      if (process.stdin.isTTY && await this.askYesNo(`Start the agent now in ${process.cwd()}? (Y/n) `)) {
+      // (51 codes, 4 linked, 2026-08-01). At a terminal it just starts: the
+      // phone is waiting on this computer, and a question here was one more
+      // place to stop (VIBE-569). Ctrl+C stops it, as before.
+      if (process.stdin.isTTY) {
         startNow = true;
+        console.log(`Starting the agent in ${process.cwd()}.`);
+        console.log('Keep this window open and the computer awake: messages from your phone run here.');
+        console.log('Ctrl+C stops it. To start it again later: npx vibekit-agent start');
       } else {
         console.log('Start the agent with:');
         console.log('  npx vibekit-agent start');
@@ -473,10 +491,11 @@ export class AgentClient {
    * Finds Codex and, at a terminal, offers what it lacks. Claude downloads
    * itself and signs in from the account; Codex does neither, so without this
    * the first message from the phone comes back "isn't installed". Asked rather
-   * than done silently: it puts global software on the computer, and a silent
-   * download would hide a broken install (docs/remote-codex-plan.md). A
-   * self-update's relaunch and pm2 have no terminal, so nothing ever waits on a
-   * question there.
+   * than done silently, with npm's output on screen, so a broken install shows
+   * (docs/remote-codex-plan.md). It goes in the agent's own folder
+   * (~/.vibekit/codex), not npm's global one, which often needs sudo on a Mac
+   * (VIBE-569). A self-update's relaunch and pm2 have no terminal, so nothing
+   * ever waits on a question there.
    */
   private async setUpCodex(): Promise<void> {
     const interactive = !!process.stdin.isTTY;
@@ -484,8 +503,10 @@ export class AgentClient {
     // reads as not installed instead of failing every message.
     this.codexBinary = findCodexBinary();
     if (!this.codexBinary && interactive
-      && await this.askYesNo('No working Codex on this computer. Install it now with `npm install -g @openai/codex`? (Y/n) ')
-      && await this.runAtTerminal('npm', ['install', '-g', '@openai/codex'])) {
+      && await this.askYesNo(ownCodexBinary()
+        ? 'No working Codex on this computer. Install it now (into ~/.vibekit/codex)? (Y/n) '
+        : 'No working Codex on this computer. Install it now with `npm install -g @openai/codex`? (Y/n) ')
+      && await this.runAtTerminal('npm', codexInstallArgs())) {
       this.codexBinary = findCodexBinary();
     }
     if (!this.codexBinary) return;
@@ -496,7 +517,7 @@ export class AgentClient {
       && await this.runAtTerminal(this.codexBinary.path, ['login'])) {
       return;
     }
-    console.log('Codex is not logged in on this computer. Run `codex login`; messages work as soon as you do.');
+    console.log(`Codex is not logged in on this computer. Run \`${codexCommands(this.codexBinary.path).codex} login\`; messages work as soon as you do.`);
   }
 
   /** Runs a command the person can see and answer. True when it exits 0. */
@@ -785,10 +806,10 @@ export class AgentClient {
       if (this.codexBinary) {
         console.log(`Codex found: ${this.codexBinary.path} (v${this.codexBinary.version})`);
         if (isOlderVersion(this.codexBinary.version, CODEX_TESTED_VERSION)) {
-          console.log(`This Codex is older than v${CODEX_TESTED_VERSION}, the version VibeKit Remote was tested with. If messages fail, run: npm i -g @openai/codex@latest`);
+          console.log(`This Codex is older than v${CODEX_TESTED_VERSION}, the version VibeKit Remote was tested with. If messages fail, run: ${codexCommands(this.codexBinary.path).install}@latest`);
         }
       } else {
-        console.log('\nCodex not found. Install it with `npm i -g @openai/codex`, then run `codex login`.');
+        console.log('\nCodex not found. Stop the agent and run `npx vibekit-agent start` in a terminal: it offers to install Codex.');
       }
     } else {
       // Check for claude binary at startup
@@ -979,7 +1000,7 @@ export class AgentClient {
     // its close event) fire AFTER the next run has been assigned — without
     // the gates, the old run's tail text leaked into the new run's buffer and
     // the old close handler nulled the NEW run, which disarmed Stop,
-    // the 5-min kill timer, and the idle check that gates self-update.
+    // the run kill timer, and the idle check that gates self-update.
     const proc = spawn(command, spawnArgs, {
       cwd: this.workingDirectory,
       env: process.env,
@@ -1151,7 +1172,7 @@ export class AgentClient {
   private beginRun(run: ActiveRun): void {
     this.activeRun = run;
 
-    // Hard 5-min kill timer. Mirrors the server's SSE inactivity ceiling so
+    // Hard kill timer (RUN_TIMEOUT_MS), under the server's run ceiling, so
     // a wedged run (infinite bash loop, stuck API call, --continue session
     // corruption) doesn't block every subsequent message indefinitely. Power
     // users on multi-hour bash can disable with VIBEKIT_AGENT_NO_TIMEOUT=1.
@@ -1164,9 +1185,10 @@ export class AgentClient {
         if (this.activeRun !== run) return;
         console.log(`[Agent] ${run.engine} run exceeded ${AgentClient.RUN_TIMEOUT_MS / 1000}s, stopping`);
         if (chatIdAtStart) {
+          // The words name RUN_TIMEOUT_MS; a test shortens the timer, not the text.
           this.sendResponse(
             chatIdAtStart,
-            "_Run exceeded 5 minutes and was stopped. Try a smaller task or split it up._",
+            "_Run exceeded 13 minutes and was stopped. Try a smaller task or split it up._",
             'complete'
           );
         }
@@ -2018,7 +2040,7 @@ export class AgentClient {
         // Explicit user Stop from iOS/Telegram. Before this existed the app's
         // Stop button was client-side only — the Claude run kept going on the
         // agent machine (visible again on window re-open) until it finished
-        // or hit the 5-min hard kill.
+        // or hit the hard kill timer.
         this.handleCancel();
         break;
 
@@ -2149,7 +2171,7 @@ export class AgentClient {
     const underPm2 = process.env.pm_id != null || !!process.env.PM2_HOME;
     if (!underPm2) {
       try {
-        const child = spawn(process.execPath, process.argv.slice(1), {
+        const child = spawn(process.execPath, relaunchArgs(process.argv.slice(1), this.workingDirectory), {
           cwd: process.cwd(),
           env: process.env,
           detached: true,
@@ -2314,7 +2336,7 @@ export class AgentClient {
         // text of SSE error events with Claude-specific help, on every build
         // in the wild. Narration the user watched stays above the error.
         const errLine = end.error
-          ? codexErrorReply(end.error, { resetsAtSec: codex.rateLimitResetsAtSec, testedVersion: CODEX_TESTED_VERSION })
+          ? codexErrorReply(end.error, { resetsAtSec: codex.rateLimitResetsAtSec, testedVersion: CODEX_TESTED_VERSION, commands: codexCommands(codex.binary) })
           : 'Codex ended this run before it finished. Send your message again.';
         this.sendResponse(this.currentChatId, narration ? `${narration}\n\n_${errLine}_` : errLine, 'complete');
       }

@@ -53,7 +53,7 @@ interface FileChange {
 export const CODEX_NOT_LOGGED_IN =
   "Codex on this computer isn't signed in, or OpenAI refused its sign-in. On that computer, run `codex login`, then send your message again.";
 export const CODEX_NOT_INSTALLED =
-  "Codex isn't installed on this computer. On that computer, run `npm i -g @openai/codex`, then send your message again.";
+  "Codex isn't installed on this computer. On that computer, stop the agent and run `npx vibekit-agent start` in a terminal: it installs Codex. Then send your message again.";
 
 /** approvalPolicy + sandbox for each access level. `sandbox` is thread/start's string form, `sandboxPolicy` is turn/start's object form. */
 export function codexPolicy(access: CodexAccess): {
@@ -117,11 +117,17 @@ function inRoughly(ms: number): string {
  */
 export function codexErrorReply(
   err: CodexError,
-  ctx: { resetsAtSec?: number | null; nowMs?: number; testedVersion?: string } = {},
+  ctx: {
+    resetsAtSec?: number | null; nowMs?: number; testedVersion?: string;
+    /** codexCommands(): how to type this Codex, and the install that updates it. */
+    commands?: { codex: string; install: string };
+  } = {},
 ): string {
   switch (err.info) {
     case 'unauthorized':
-      return CODEX_NOT_LOGGED_IN;
+      return ctx.commands && ctx.commands.codex !== 'codex'
+        ? CODEX_NOT_LOGGED_IN.replace('`codex login`', `\`${ctx.commands.codex} login\``)
+        : CODEX_NOT_LOGGED_IN;
     case 'notInstalled':
       return CODEX_NOT_INSTALLED;
     case 'usageLimitExceeded': {
@@ -136,7 +142,7 @@ export function codexErrorReply(
     case 'contextWindowExceeded':
       return 'This conversation is too long for Codex. Start a new conversation and try again.';
     case 'unsupported':
-      return `This version of Codex isn't supported yet. On that computer, run \`npm i -g @openai/codex@${ctx.testedVersion || 'latest'}\`, then send your message again.`;
+      return `This version of Codex isn't supported yet. On that computer, run \`${ctx.commands?.install ?? 'npm install -g @openai/codex'}@${ctx.testedVersion || 'latest'}\`, then send your message again.`;
     case 'startFailed':
       return `Could not start Codex on this computer: ${err.message.slice(0, 300)}`;
     case 'crashed':
